@@ -133,3 +133,58 @@ test("packLines, estimateTokens, SpeechCache", () => {
   assert.equal(cache.get("Kore", "hello"), "AUDIO");
   assert.equal(cache.get("Puck", "hello"), undefined);
 });
+
+test("overflow: burst spills to second model instead of queueing 60s", async () => {
+  const clock = new VirtualClock();
+  const router = new ModelRouter([
+    { id: "a", limits: { rpm: 10, tpm: 100000, rpd: 100 } },
+    { id: "b", limits: { rpm: 10, tpm: 100000, rpd: 100 } },
+  ], { clock });
+  for (let i = 0; i < 9; i++) router.limiter("a").record(1); // a at 90% cap
+  const before = clock.t;
+  const { modelId } = await router.run(["a", "b"], "hi", async (m) => m);
+  assert.equal(modelId, "b");
+  assert.equal(clock.t, before); // no 60s sleep
+});
+
+test("daily reset follows Pacific midnight, not UTC", async () => {
+  const clock = new VirtualClock();
+  clock.t = Date.UTC(2026, 11, 25, 6, 0, 0); // Dec 24, 10pm Pacific
+  const limiter = new RateLimiter({ rpm: 1000, tpm: 1000000, rpd: 10 }, clock);
+  for (let i = 0; i < 9; i++) await limiter.acquire(1);
+  assert.equal(limiter.dailyExhausted(), true);
+  clock.t = Date.UTC(2026, 11, 25, 7, 0, 0); // UTC date changed, Pacific not yet (11pm)
+  assert.equal(limiter.dailyExhausted(), true);
+  clock.t = Date.UTC(2026, 11, 25, 8, 30, 0); // past Pacific midnight
+  assert.equal(limiter.dailyExhausted(), false);
+});
+
+test("daily-quota 429 detected from error body, no retries burned", async () => {
+  const clock = new VirtualClock();
+  const router = new ModelRouter([
+    { id: "a", limits: { rpm: 100, tpm: 100000, rpd: 100 } },
+    { id: "b", limits: { rpm: 100, tpm: 100000, rpd: 100 } },
+  ], { clock });
+  let aCalls = 0;
+  const { modelId } = await router.run(["a", "b"], "hi", async (m) => {
+    if (m === "a") { aCalls++; throw new HttpError(429, "Quota exceeded: GenerateRequestsPerDayPerProjectPerModel"); }
+    return "ok";
+  });
+  assert.equal(aCalls, 1);
+  assert.equal(modelId, "b");
+  assert.equal(router.limiter("a").dailyExhausted(), true);
+});
+
+test("per-minute 429 cools model down for other requests", async () => {
+  const clock = new VirtualClock();
+  const router = new ModelRouter([
+    { id: "a", limits: { rpm: 100, tpm: 100000, rpd: 100 } },
+    { id: "b", limits: { rpm: 100, tpm: 100000, rpd: 100 } },
+  ], { clock, maxRetriesPerModel: 0 });
+  await assert.rejects(() => router.run(["a"], "hi", async () => {
+    throw new HttpError(429, "slow down", 30_000);
+  }));
+  assert.ok(router.limiter("a").waitMs(1) >= 30_000);
+  const { modelId } = await router.run(["a", "b"], "hi", async (m) => m);
+  assert.equal(modelId, "b"); // overflow while a cools down
+});

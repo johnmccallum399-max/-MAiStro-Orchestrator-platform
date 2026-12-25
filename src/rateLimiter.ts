@@ -20,9 +20,8 @@ interface Stamp { at: number; tokens: number; }
  * Per-model sliding-window limiter.
  * Stays at `headroom` (default 90%) of every ceiling so a burst from
  * another process sharing the same project does not tip us into a 429.
- * Requests queue FIFO per model. Daily counts reset on UTC date change;
- * Google resets RPD at midnight Pacific, so UTC reset is conservative
- * for part of the day and exact enough for pacing.
+ * Requests queue FIFO per model. Daily counts reset at midnight
+ * Pacific, matching Google's RPD reset.
  */
 export class RateLimiter {
   readonly limits: ModelLimits;
@@ -32,6 +31,7 @@ export class RateLimiter {
   private dayKey = "";
   private dayCount = 0;
   private queue: Promise<void> = Promise.resolve();
+  private cooldownUntil = 0;
 
   constructor(limits: ModelLimits, clock: Clock = systemClock, headroom = 0.9) {
     this.limits = limits;
@@ -44,7 +44,9 @@ export class RateLimiter {
   }
 
   private rollDay(now: number): void {
-    const key = new Date(now).toISOString().slice(0, 10);
+    const key = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit",
+    }).format(new Date(now));
     if (key !== this.dayKey) {
       this.dayKey = key;
       this.dayCount = 0;
@@ -62,11 +64,12 @@ export class RateLimiter {
     const now = this.clock.now();
     this.rollDay(now);
     if (this.dayCount >= this.cap(this.limits.rpd)) return Infinity;
+    const cooldown = this.cooldownUntil - now;
     this.stamps = this.stamps.filter((s) => now - s.at < 60_000);
     const rpmCap = this.cap(this.limits.rpm);
     const tpmCap = this.cap(this.limits.tpm);
     const usedTokens = this.stamps.reduce((a, s) => a + s.tokens, 0);
-    if (this.stamps.length < rpmCap && usedTokens + tokens <= tpmCap) return 0;
+    if (this.stamps.length < rpmCap && usedTokens + tokens <= tpmCap) return Math.max(0, cooldown);
     // Wait until enough old stamps age out of the 60s window.
     let count = this.stamps.length;
     let toks = usedTokens;
@@ -75,15 +78,20 @@ export class RateLimiter {
       count -= 1;
       toks -= s.tokens;
       if (count < rpmCap && toks + tokens <= tpmCap) {
-        return Math.max(0, s.at + 60_000 - now);
+        return Math.max(0, cooldown, s.at + 60_000 - now);
       }
     }
     // A single request bigger than the whole TPM budget: let it through
     // alone rather than deadlock, once the window is empty.
     if (tokens > tpmCap && this.stamps.length > 0) {
-      return Math.max(0, this.stamps[this.stamps.length - 1].at + 60_000 - now);
+      return Math.max(0, cooldown, this.stamps[this.stamps.length - 1].at + 60_000 - now);
     }
-    return 0;
+    return Math.max(0, cooldown);
+  }
+
+  /** Block this model for all queued requests (e.g. after a 429). */
+  coolDown(ms: number): void {
+    this.cooldownUntil = Math.max(this.cooldownUntil, this.clock.now() + ms);
   }
 
   /** Record a request now. Caller must have checked waitMs. */

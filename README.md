@@ -53,8 +53,7 @@ Flash), `tts` (Flash TTS, then Flash-Lite TTS).
   attach to the project, not the key.
 - **Token counts** are estimated at ~4 characters per token. Fine for
   pacing, not for billing.
-- Daily counts reset on UTC date change here; Google resets at
-  midnight Pacific. Conservative, not exact.
+- Daily counts reset at midnight Pacific, matching Google.
 
 ## Tests
 

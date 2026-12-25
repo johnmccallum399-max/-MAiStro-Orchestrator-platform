@@ -16,19 +16,20 @@ import type { ModelSpec } from "./modelRouter.ts";
  */
 export const GEMINI_MODELS: ModelSpec[] = [
   { id: "gemini-3.8-flash", limits: { rpm: 1000, tpm: 2_000_000, rpd: 10_000 } },
-  { id: "gemini-3.8-flash-lite", limits: { rpm: 4000, tpm: 4_000_000, rpd: 150_000 } },
+  { id: "gemini-3.5-flash-lite", limits: { rpm: 4000, tpm: 4_000_000, rpd: 150_000 } },
   { id: "gemini-3.8-flash-tts", limits: { rpm: 10, tpm: 10_000, rpd: 100 } },
   { id: "gemini-3.8-flash-lite-tts", limits: { rpm: 10, tpm: 10_000, rpd: 100 } },
+  // Still present in Gypsy's project (most-used TTS model on her
+  // screenshot) despite a scheduled preview shutdown. Kept as the
+  // last TTS fallback; if Google kills it, calls fail over past it
+  // only on error, so remove it once AI Studio drops it.
+  { id: "gemini-3.1-flash-tts-preview", limits: { rpm: 10, tpm: 10_000, rpd: 100 } },
 ];
 
 export const CHAINS: Record<string, string[]> = {
-  text: ["gemini-3.8-flash", "gemini-3.8-flash-lite"],
-  fast: ["gemini-3.8-flash-lite", "gemini-3.8-flash"],
-  // Flash TTS first for quality, Lite TTS as the overflow. The older
-  // preview TTS models were scheduled for shutdown in late 2026, so
-  // they are deliberately not in the chain; add one here if your
-  // project still shows it alive.
-  tts: ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"],
+  text: ["gemini-3.8-flash", "gemini-3.5-flash-lite"],
+  fast: ["gemini-3.5-flash-lite", "gemini-3.8-flash"],
+  tts: ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts", "gemini-3.1-flash-tts-preview"],
 };
 
 /** Rough pacing estimate only: ~4 characters per token. Not billing. */
@@ -99,7 +100,15 @@ export function createGeminiTransport(apiKey: string, fetchFn: typeof fetch = fe
     });
     if (!res.ok) {
       const retryAfter = res.headers.get("retry-after");
-      const retryAfterMs = retryAfter ? Number(retryAfter) * 1000 : undefined;
+      let retryAfterMs: number | undefined;
+      if (retryAfter) {
+        const seconds = Number(retryAfter);
+        if (Number.isFinite(seconds)) retryAfterMs = seconds * 1000;
+        else {
+          const when = Date.parse(retryAfter);
+          if (Number.isFinite(when)) retryAfterMs = Math.max(0, when - Date.now());
+        }
+      }
       const detail = await res.text().catch(() => "");
       throw new HttpError(res.status, `Gemini ${modelId} ${res.status}: ${detail.slice(0, 300)}`, retryAfterMs);
     }
