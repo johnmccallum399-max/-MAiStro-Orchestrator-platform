@@ -1,0 +1,1 @@
+{"description":"Zero-dependency Gemini model router with per-model rate limiting and fallback chains.","engines":{"node":">=22"},"exports":{".":"./src/index.ts"},"name":"maistro-orchestrator-router","private":true,"scripts":{"test":"node --test \"test/*.test.ts\""},"type":"module","version":"0.1.0"}
